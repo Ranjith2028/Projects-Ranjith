@@ -1,0 +1,192 @@
+#include <Servo.h>
+#include <SoftwareSerial.h>
+
+// ── Bluetooth ──────────────────────────────────────────
+SoftwareSerial BT(0, 1);   // RX, TX  (use pins 2,3 if 0,1 conflict)
+
+// ── Motor Driver L293D Pins ───────────────────────────
+// LEFT motors
+#define ENA  5   // PWM speed left
+#define IN1  6
+#define IN2  7
+// RIGHT motors
+#define ENB  10  // PWM speed right
+#define IN3  8
+#define IN4  9
+
+// ── Ultrasonic Sensor ─────────────────────────────────
+#define TRIG 11
+#define ECHO 12
+
+// ── Servo Motor ───────────────────────────────────────
+#define SERVO_PIN 3
+Servo scanServo;
+
+// ── Settings ──────────────────────────────────────────
+const int  SPEED       = 255;   // max speed (0-255)
+const int  STOP_DIST   = 20;    // cm — stop if object closer than this
+const long SCAN_DELAY  = 150;   // ms between ultrasonic reads
+
+// ── State ─────────────────────────────────────────────
+char     cmd          = 'S';
+bool     blocked      = false;
+unsigned long lastScan = 0;
+int      servoAngle   = 90;
+int      servoDir     = 1;
+
+// ──────────────────────────────────────────────────────
+void setup() {
+  // Motor pins
+  pinMode(ENA, OUTPUT); pinMode(ENB, OUTPUT);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+
+  // Ultrasonic
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+
+  // Servo — sweeps 60°–120° for scanning
+  scanServo.attach(SERVO_PIN);
+  scanServo.write(90);
+
+  BT.begin(9600);
+  Serial.begin(9600);
+  stopMotors();
+}
+
+// ──────────────────────────────────────────────────────
+long readDistance() {
+  digitalWrite(TRIG, LOW);  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  long duration = pulseIn(ECHO, HIGH, 30000); // 30ms timeout
+  return duration * 0.034 / 2;               // cm
+}
+
+// ──────────────────────────────────────────────────────
+void setMotors(int leftDir, int rightDir, int spd) {
+  // leftDir / rightDir: 1=forward, -1=backward, 0=stop
+  analogWrite(ENA, spd);
+  analogWrite(ENB, spd);
+
+  digitalWrite(IN1, leftDir  ==  1 ? HIGH : LOW);
+  digitalWrite(IN2, leftDir  == -1 ? HIGH : LOW);
+  digitalWrite(IN3, rightDir ==  1 ? HIGH : LOW);
+  digitalWrite(IN4, rightDir == -1 ? HIGH : LOW);
+}
+
+void stopMotors()   { setMotors(0,  0,  0);     }
+void moveForward()  { setMotors(1,  1,  SPEED); }
+void moveBackward() { setMotors(-1,-1,  SPEED); }
+void turnLeft()     { setMotors(-1, 1,  SPEED); }
+void turnRight()    { setMotors(1, -1,  SPEED); }
+
+// ──────────────────────────────────────────────────────
+void loop() {
+
+  // 1. Read Bluetooth command
+  if (BT.available()) {
+    cmd = (char)BT.read();
+    Serial.print("CMD: "); Serial.println(cmd);
+  }
+
+  // 2. Sweep servo & check distance periodically
+  if (millis() - lastScan > SCAN_DELAY) {
+    lastScan = millis();
+
+    // Sweep 60°–120°
+    servoAngle += (5 * servoDir);
+    if (servoAngle >= 120) servoDir = -1;
+    if (servoAngle <= 60)  servoDir =  1;
+    scanServo.write(servoAngle);
+
+    long dist = readDistance();
+    blocked = (dist > 0 && dist < STOP_DIST);
+
+    Serial.print("Dist: "); Serial.print(dist);
+    Serial.print(" cm | Blocked: "); Serial.println(blocked);
+
+    if (blocked) {
+      stopMotors();
+      BT.println("BLOCKED");
+    }
+  }
+
+  // 3. Execute movement only if not blocked
+  if (!blocked) {
+    switch (cmd) {
+      case 'F': moveForward();  break;
+      case 'B': moveBackward(); break;
+      case 'L': turnLeft();     break;
+      case 'R': turnRight();    break;
+      case 'S': stopMotors();   break;
+      default:  stopMotors();   break;
+    }
+  }
+}
+```
+
+---
+
+## 📱 Bluetooth Commands (from phone app)
+
+Use any serial Bluetooth terminal app (e.g. **Arduino Bluetooth Controller** or **Serial Bluetooth Terminal**) and send these single characters:
+
+| Key | Action |
+|-----|--------|
+| `F` | Forward |
+| `B` | Backward |
+| `L` | Turn Left |
+| `R` | Turn Right |
+| `S` | Stop |
+
+---
+
+## 🔌 Circuit Diagram
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    POWER SUPPLY                              │
+│   3x 2200mAh Li-Ion = ~11.1V nominal                        │
+│   Battery (+) ──┬──► L293D Pin 8 (Motor Vcc, 5–36V)        │
+│                 └──► 7805 or DC-DC buck ──► Arduino VIN     │
+│   Battery (–) ──────► Common GND (all GNDs connected)       │
+└─────────────────────────────────────────────────────────────┘
+
+ARDUINO UNO ◄──► L293D (Motor Driver)
+─────────────────────────────────────
+Arduino D5  (PWM) ──► L293D Pin 1  (ENA)
+Arduino D6        ──► L293D Pin 2  (IN1)
+Arduino D7        ──► L293D Pin 7  (IN2)
+Arduino D8        ──► L293D Pin 10 (IN3)
+Arduino D9        ──► L293D Pin 15 (IN4)
+Arduino D10 (PWM) ──► L293D Pin 9  (ENB)
+Arduino GND       ──► L293D Pin 4,5,12,13 (GND pins)
+Arduino 5V        ──► L293D Pin 16 (Logic Vcc)
+
+L293D ──► MOTORS
+─────────────────
+L293D Pin 3  (OUT1) ──┐
+L293D Pin 6  (OUT2) ──┴──► Left Motor Pair  (motors in parallel)
+
+L293D Pin 11 (OUT3) ──┐
+L293D Pin 14 (OUT4) ──┴──► Right Motor Pair (motors in parallel)
+
+ARDUINO ◄──► HC-05 BLUETOOTH
+─────────────────────────────
+HC-05 VCC  ──► Arduino 5V
+HC-05 GND  ──► Arduino GND
+HC-05 TX   ──► Arduino D0 (RX)
+HC-05 RX   ──► Arduino D1 (TX)  [use 1kΩ+2kΩ voltage divider on RX]
+
+ARDUINO ◄──► HC-SR04 ULTRASONIC
+─────────────────────────────────
+HC-SR04 VCC  ──► Arduino 5V
+HC-SR04 GND  ──► Arduino GND
+HC-SR04 TRIG ──► Arduino D11
+HC-SR04 ECHO ──► Arduino D12
+
+ARDUINO ◄──► SERVO MOTOR
+─────────────────────────
+Servo Signal ──► Arduino D3 (PWM)
+Servo VCC    ──► External 5V (from buck converter, NOT Arduino 5V!)
+Servo GND    ──► Arduino GND (common)
